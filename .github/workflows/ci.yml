@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+    branches: [ main, master, develop ]
+
+jobs:
+  test:
+    name: Lint, test & dry-run
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Syntax check
+        run: python -m py_compile BoursoBankScrap.py
+
+      - name: Run smoke tests
+        run: pytest tests_smoke.py -v
+
+      - name: Dry-run smoke (end-to-end, no network)
+        run: python BoursoBankScrap.py true 11111111 12345678 fake_account "" 0
+
+      - name: Verify output artifacts exist
+        run: |
+          test -f output/last_run.txt || (echo "❌ last_run.txt missing" && exit 1)
+          ls output/boursorama_transactions_dry_run_*.csv | head -1 || (echo "❌ no CSV output found" && exit 1)
+          echo "✅ output artifacts present"
+

@@ -7,10 +7,10 @@ WORKDIR /app
 COPY BoursoBankScrap.py /app/script.py
 
 # Default env variables (can be overridden at runtime)
-ENV PARAM1=true \
-    PARAM2=11111111 \
-    PARAM3=12345678 \
-    PARAM4=fake_account \
+ENV DRY_RUN=true \
+    CLIENT_NUMBER=11111111 \
+    NUMERIC_PASSWORD=12345678 \
+    ACCOUNT=fake_account \
     CRON_SCHEDULE="0 2 * * *" \
     DISCORDHOOK="" \
     NB_DAYS=30

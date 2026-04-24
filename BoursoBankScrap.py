@@ -17,8 +17,7 @@ import sys
 import re
 import io
 import os
-import csv
-import getpass
+import argparse
 from datetime import datetime, timedelta
 
 import requests
@@ -35,6 +34,7 @@ PASSWORD_POST = f"{BASE}/connexion/saisie-mot-de-passe"
 EXPORT_URL = f"{BASE}/budget/exporter-mouvements"
 OUTPUT_FOLDER = "output"
 SAVE_FILE = os.path.join(OUTPUT_FOLDER, "last_run.txt")
+REQUEST_TIMEOUT = 30
 
 # Known SVG length -> digit map found in the referenced article.
 # The article uses base64/svg-detected-lengths. These were observed in Nov 2024; adjust if needed.
@@ -54,6 +54,11 @@ B64_SVG_LEN_MAP = {
 # ---------- Helpers ----------
 def debug(msg):
     print("[DEBUG]", msg, file=sys.stderr)
+
+
+def safe_filename_part(value: str) -> str:
+    """Keep generated output filenames portable and deterministic."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(value))
 
 def extract_token_from_login(html_text):
     """
@@ -114,7 +119,7 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
 
         # Step 1: initial GET to collect cookies and token
         debug("Fetching login page to collect initial cookies and token...")
-        resp_login_1 = session.get(LOGIN_PAGE)
+        resp_login_1 = session.get(LOGIN_PAGE, timeout=REQUEST_TIMEOUT)
         resp_login_1.raise_for_status()
 
         # The page sets a __brs_mit cookie in JS — the site may require that cookie to be present.
@@ -127,13 +132,12 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
         cookie_value = m.group(1)
         session.cookies.set("__brs_mit", cookie_value)
 
-        resp_login_2 = session.get(LOGIN_PAGE)
+        resp_login_2 = session.get(LOGIN_PAGE, timeout=REQUEST_TIMEOUT)
         resp_login_2.raise_for_status()
-        # The article mentions some cookies are set in the returned page. We'll use session cookies as-is.
-        cookies = session.cookies.get_dict()
         token = extract_token_from_login(resp_login_2.text)
         if token is None:
-            debug("Could not find form[_token]. The page structure may have changed.")
+            print("Could not find form[_token]. The page structure may have changed.", file=sys.stderr)
+            return
         else:
             debug("Found form token.")
 
@@ -150,7 +154,7 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
           - the SVG content, derive path length and map to digits using B64_SVG_LEN_MAP
         Returns mapping digit -> 3-letter-group
         """
-        resp_clavier = session.get(CLAVIER_URL)
+        resp_clavier = session.get(CLAVIER_URL, timeout=REQUEST_TIMEOUT)
         resp_clavier.raise_for_status()
         soup = BeautifulSoup(resp_clavier.text, "html.parser")
 
@@ -160,10 +164,11 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
             matrix_key = btn.get("data-matrix-key")
             # find the inner img; prefer path 'd' attribute length
             img = btn.find("img")
-            if img:
-                # try to find path(s) and compute length of path d attribute
-                path = img.get("src")
-                path_len = len(path)
+            if not img:
+                continue
+            # try to find path(s) and compute length of path d attribute
+            path = img.get("src") or ""
+            path_len = len(path)
 
             digit = B64_SVG_LEN_MAP.get(path_len)
             if digit is None:
@@ -202,7 +207,8 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
             matrix_random_challenge = m.group('val')
 
         if not matrix_random_challenge:
-            debug("Could not extract matrixRandomChallenge automatically. The value may be embedded differently.")
+            print("Could not extract matrixRandomChallenge automatically. The value may be embedded differently.", file=sys.stderr)
+            return
 
         # perform login POST
         debug("Submitting login form...")
@@ -224,7 +230,7 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
             "X-Requested-With": "XMLHttpRequest",
         }
 
-        post_resp = session.post(PASSWORD_POST, data=data, headers=headers)
+        post_resp = session.post(PASSWORD_POST, data=data, headers=headers, timeout=REQUEST_TIMEOUT)
         # The site may return JSON or redirect with cookies. Inspect response.
         if post_resp.status_code not in (200, 302):
             debug(f"Login POST returned status {post_resp.status_code}. Response snippet:\n{post_resp.text[:400]}")
@@ -232,7 +238,6 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
             return
 
         debug("Login POST done. Inspecting cookies for auth tokens...")
-        current_cookies = session.cookies.get_dict()
         # The article notes some final cookies like brsxds_* and ckln<sha>. We'll just proceed with whatever cookies we have.
 
         ################################
@@ -256,7 +261,7 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
         # Try to discover account id from "mon-budget/generate" endpoint (server-side rendered HTML)
         debug("Attempting to discover account id from mon-budget/generate ...")
         budget_url = f"{BASE}/mon-budget/generate"
-        resp_budget = session.get(budget_url)
+        resp_budget = session.get(budget_url, timeout=REQUEST_TIMEOUT)
         if resp_budget.status_code == 200:
             soup = BeautifulSoup(resp_budget.text, "html.parser")
             # try to find input or select for movementSearch[selectedAccounts][] or account ids in HTML
@@ -274,7 +279,7 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
             return
 
         debug(f"Downloading CSV for account {params['movementSearch[selectedAccounts][]']} from {params['movementSearch[fromDate]']} to {params['movementSearch[toDate]']}")
-        csv_resp = session.get(EXPORT_URL, params=params)
+        csv_resp = session.get(EXPORT_URL, params=params, timeout=REQUEST_TIMEOUT)
         if csv_resp.status_code != 200:
             debug(f"CSV fetch returned status {csv_resp.status_code}. Response snippet:\n{csv_resp.text[:500]}")
             print("Failed to fetch CSV. The response may be HTML error page (range invalid or no results) or site changed.", file=sys.stderr)
@@ -301,10 +306,20 @@ def main(dry_run, client_number,numeric_password,account,from_date,discord_hook)
         account_name_output = params['movementSearch[selectedAccounts][]']
     else :
         account_name_output = f"dry_run_{account}"
-        df = pd.read_csv(io.StringIO("fake file"))
+        # Keep dry-run deterministic and file-writeable without parsing fake CSV content.
+        df = pd.DataFrame([
+            {
+                "mode": "dry_run",
+                "account": account_name_output,
+                "from_date": from_date.strftime('%Y-%m-%d'),
+                "to_date": to_date.strftime('%Y-%m-%d'),
+            }
+        ])
 
     # Example CSV file
-    outfn = f"boursorama_transactions_{account_name_output}_{from_date.strftime('%Y%m%d')}_{to_date.strftime('%Y%m%d')}.csv"
+    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+    safe_account_name = safe_filename_part(account_name_output)
+    outfn = f"boursorama_transactions_{safe_account_name}_{from_date.strftime('%Y%m%d')}_{to_date.strftime('%Y%m%d')}.csv"
     outfn_path = os.path.join(OUTPUT_FOLDER, outfn)
 
     df.to_csv(outfn_path, index=False)
@@ -333,9 +348,9 @@ def retrieve_prev_date(nb_days):
                 diff = datetime.today() - return_prev_date
                 print(f"Last run was on: {return_prev_date}")
 
-                # Stop if diff is less than 25 days
+                # Stop if elapsed days is lower than configured nb_day.
                 if diff.days < nb_day:
-                    print("⏹ Stopping: less than 30 days since last run.")
+                    print(f"⏹ Stopping: less than {nb_day} days since last run.")
                     sys.exit(0)
 
             except ValueError:
@@ -361,13 +376,40 @@ if __name__ == "__main__":
     print("Current working directory:", os.getcwd())
     print("Script directory:", os.path.dirname(os.path.abspath(__file__)))
 
-    # sys.argv[0] is the script name, so parameters start at index 1
-    if len(sys.argv) != 7:
-        print(f"Usage: python {sys.argv[0]} dry_run client_number numeric_password account nb_day")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description="Boursobank transaction scraper",
+        formatter_class=argparse.RawTextHelpFormatter,
+    )
+    parser.add_argument(
+        "dry_run",
+        help="Skip real HTTP requests. Use: true | false",
+    )
+    parser.add_argument(
+        "client_number",
+        help="Boursobank client number (digits only)",
+    )
+    parser.add_argument(
+        "numeric_password",
+        help="8-digit numeric password",
+    )
+    parser.add_argument(
+        "account",
+        help="Account identifier passed to the CSV exporter",
+    )
+    parser.add_argument(
+        "discord_hook",
+        help="Discord webhook URL for run notifications (empty string to skip)",
+    )
+    parser.add_argument(
+        "nb_days",
+        help="Minimum number of days between runs; script exits early if last run is more recent",
+        type=int,
+    )
 
-    prev_date = retrieve_prev_date(sys.argv[6])
-    flag = sys.argv[1].lower() in ("true", "1", "yes")
+    args = parser.parse_args()
 
-    main(flag, sys.argv[2], sys.argv[3], sys.argv[4], prev_date, sys.argv[5])
+    prev_date = retrieve_prev_date(args.nb_days)
+    flag = args.dry_run.lower() in ("true", "1", "yes")
+
+    main(flag, args.client_number, args.numeric_password, args.account, prev_date, args.discord_hook)
 
